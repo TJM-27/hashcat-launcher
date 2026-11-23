@@ -120,6 +120,52 @@ function Get-AttackArgumentList {
     return ,$list.ToArray()
 }
 
+function ConvertTo-ProcessArgumentText {
+    param([string[]]$Arguments)
+
+    $quotedArgs = foreach ($argument in $Arguments) {
+        $value = if ($null -eq $argument) { "" } else { [string]$argument }
+        if ($value.Length -gt 0 -and $value -notmatch '[\s"]') {
+            $value
+            continue
+        }
+
+        $builder = New-Object System.Text.StringBuilder
+        [void]$builder.Append('"')
+        $backslashCount = 0
+
+        foreach ($character in $value.ToCharArray()) {
+            if ($character -eq [char]92) {
+                $backslashCount++
+                continue
+            }
+
+            if ($character -eq [char]34) {
+                if ($backslashCount -gt 0) {
+                    [void]$builder.Append([string]::new([char]92, ($backslashCount * 2)))
+                    $backslashCount = 0
+                }
+                [void]$builder.Append('\"')
+                continue
+            }
+
+            if ($backslashCount -gt 0) {
+                [void]$builder.Append([string]::new([char]92, $backslashCount))
+                $backslashCount = 0
+            }
+            [void]$builder.Append($character)
+        }
+
+        if ($backslashCount -gt 0) {
+            [void]$builder.Append([string]::new([char]92, ($backslashCount * 2)))
+        }
+        [void]$builder.Append('"')
+        $builder.ToString()
+    }
+
+    return [string]::Join(" ", $quotedArgs)
+}
+
 function Get-AppIconPath {
     $scriptDir = Get-AppRoot
     $candidates = @(
@@ -654,7 +700,7 @@ function Show-Recovered {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
-        $psi.Arguments = "-m $mode --show `"$hashPath`""
+        $psi.Arguments = ConvertTo-ProcessArgumentText -Arguments @("-m", $mode, "--show", $hashPath)
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         $stdout = $proc.StandardOutput.ReadToEnd()
@@ -1051,8 +1097,7 @@ $btnRun.Add_Click({
         -IncrementMax $incMaxArg `
         -RulesPath $rulesPath
 
-    $quotedArgs = $argList | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
-    $argsText = [string]::Join(" ", $quotedArgs)
+    $argsText = ConvertTo-ProcessArgumentText -Arguments $argList
 
     $txtOutput.Clear()
     Append-Output ("Command: `"" + $exePath + "`" " + $argsText + "`r`n")
@@ -1067,7 +1112,7 @@ $btnRun.Add_Click({
         Cleanup-RunLog
         $script:RunLogPath = Join-Path $env:TEMP ("hc_gui_run_" + [Guid]::NewGuid().ToString("N") + ".log")
         $script:RunLogReadPos = 0
-        $proc = Start-Process -FilePath $exePath -ArgumentList $argList -WorkingDirectory $workingDir -NoNewWindow -PassThru -RedirectStandardOutput $script:RunLogPath -RedirectStandardError $script:RunLogPath
+        $proc = Start-Process -FilePath $exePath -ArgumentList $argsText -WorkingDirectory $workingDir -NoNewWindow -PassThru -RedirectStandardOutput $script:RunLogPath -RedirectStandardError $script:RunLogPath
     } catch {
         Cleanup-RunLog
         Cleanup-TempHash
