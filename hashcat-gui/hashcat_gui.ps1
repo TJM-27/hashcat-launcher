@@ -120,6 +120,52 @@ function Get-AttackArgumentList {
     return ,$list.ToArray()
 }
 
+function ConvertTo-ProcessArgumentText {
+    param([string[]]$Arguments)
+
+    $quotedArgs = foreach ($argument in $Arguments) {
+        $value = if ($null -eq $argument) { "" } else { [string]$argument }
+        if ($value.Length -gt 0 -and $value -notmatch '[\s"]') {
+            $value
+            continue
+        }
+
+        $builder = New-Object System.Text.StringBuilder
+        [void]$builder.Append('"')
+        $backslashCount = 0
+
+        foreach ($character in $value.ToCharArray()) {
+            if ($character -eq [char]92) {
+                $backslashCount++
+                continue
+            }
+
+            if ($character -eq [char]34) {
+                if ($backslashCount -gt 0) {
+                    [void]$builder.Append([string]::new([char]92, ($backslashCount * 2)))
+                    $backslashCount = 0
+                }
+                [void]$builder.Append('\"')
+                continue
+            }
+
+            if ($backslashCount -gt 0) {
+                [void]$builder.Append([string]::new([char]92, $backslashCount))
+                $backslashCount = 0
+            }
+            [void]$builder.Append($character)
+        }
+
+        if ($backslashCount -gt 0) {
+            [void]$builder.Append([string]::new([char]92, ($backslashCount * 2)))
+        }
+        [void]$builder.Append('"')
+        $builder.ToString()
+    }
+
+    return [string]::Join(" ", $quotedArgs)
+}
+
 function Get-AppIconPath {
     $scriptDir = Get-AppRoot
     $candidates = @(
@@ -143,6 +189,8 @@ $script:HashPathForRun = ""
 $script:HashcatCwd = ""
 $script:RunLogPath = $null
 $script:RunLogReadPos = 0
+$script:RunErrorLogPath = $null
+$script:RunErrorLogReadPos = 0
 $script:AttackLayoutReady = $false
 
 $script:ColorBg = [System.Drawing.Color]::FromArgb(27, 35, 48)
@@ -604,23 +652,33 @@ function Cleanup-TempHash {
 
 function Cleanup-RunLog {
     $script:RunLogReadPos = 0
+    $script:RunErrorLogReadPos = 0
     if ($script:RunLogPath -and (Test-Path -LiteralPath $script:RunLogPath)) {
         Remove-Item -LiteralPath $script:RunLogPath -Force -ErrorAction SilentlyContinue
     }
     $script:RunLogPath = $null
+    if ($script:RunErrorLogPath -and (Test-Path -LiteralPath $script:RunErrorLogPath)) {
+        Remove-Item -LiteralPath $script:RunErrorLogPath -Force -ErrorAction SilentlyContinue
+    }
+    $script:RunErrorLogPath = $null
 }
 
-function Read-RunLogIncremental {
-    if (-not $script:RunLogPath) { return }
-    if (-not (Test-Path -LiteralPath $script:RunLogPath)) { return }
+function Read-RunLogFileIncremental {
+    param(
+        [string]$Path,
+        [ref]$ReadPosition
+    )
+
+    if (-not $Path) { return }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
     try {
-        $fs = [System.IO.File]::Open($script:RunLogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         try {
-            if ($script:RunLogReadPos -gt $fs.Length) {
-                $script:RunLogReadPos = 0
+            if ($ReadPosition.Value -gt $fs.Length) {
+                $ReadPosition.Value = 0
             }
-            if ($fs.Length -le $script:RunLogReadPos) { return }
-            [void]$fs.Seek($script:RunLogReadPos, [System.IO.SeekOrigin]::Begin)
+            if ($fs.Length -le $ReadPosition.Value) { return }
+            [void]$fs.Seek([int64]$ReadPosition.Value, [System.IO.SeekOrigin]::Begin)
             $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true, 4096, $true)
             try {
                 $newText = $sr.ReadToEnd()
@@ -630,13 +688,18 @@ function Read-RunLogIncremental {
             } finally {
                 $sr.Dispose()
             }
-            $script:RunLogReadPos = $fs.Position
+            $ReadPosition.Value = $fs.Position
         } finally {
             $fs.Dispose()
         }
     } catch {
         # Ignore transient file access races while hashcat writes.
     }
+}
+
+function Read-RunLogIncremental {
+    Read-RunLogFileIncremental -Path $script:RunLogPath -ReadPosition ([ref]$script:RunLogReadPos)
+    Read-RunLogFileIncremental -Path $script:RunErrorLogPath -ReadPosition ([ref]$script:RunErrorLogReadPos)
 }
 
 function Show-Recovered {
@@ -654,7 +717,7 @@ function Show-Recovered {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
-        $psi.Arguments = "-m $mode --show `"$hashPath`""
+        $psi.Arguments = ConvertTo-ProcessArgumentText -Arguments @("-m", $mode, "--show", $hashPath)
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         $stdout = $proc.StandardOutput.ReadToEnd()
@@ -1051,8 +1114,7 @@ $btnRun.Add_Click({
         -IncrementMax $incMaxArg `
         -RulesPath $rulesPath
 
-    $quotedArgs = $argList | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
-    $argsText = [string]::Join(" ", $quotedArgs)
+    $argsText = ConvertTo-ProcessArgumentText -Arguments $argList
 
     $txtOutput.Clear()
     Append-Output ("Command: `"" + $exePath + "`" " + $argsText + "`r`n")
@@ -1066,8 +1128,10 @@ $btnRun.Add_Click({
     try {
         Cleanup-RunLog
         $script:RunLogPath = Join-Path $env:TEMP ("hc_gui_run_" + [Guid]::NewGuid().ToString("N") + ".log")
+        $script:RunErrorLogPath = Join-Path $env:TEMP ("hc_gui_run_" + [Guid]::NewGuid().ToString("N") + ".err.log")
         $script:RunLogReadPos = 0
-        $proc = Start-Process -FilePath $exePath -ArgumentList $argList -WorkingDirectory $workingDir -NoNewWindow -PassThru -RedirectStandardOutput $script:RunLogPath -RedirectStandardError $script:RunLogPath
+        $script:RunErrorLogReadPos = 0
+        $proc = Start-Process -FilePath $exePath -ArgumentList $argsText -WorkingDirectory $workingDir -NoNewWindow -PassThru -RedirectStandardOutput $script:RunLogPath -RedirectStandardError $script:RunErrorLogPath
     } catch {
         Cleanup-RunLog
         Cleanup-TempHash
