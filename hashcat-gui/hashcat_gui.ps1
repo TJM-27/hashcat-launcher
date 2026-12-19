@@ -120,6 +120,49 @@ function Get-AttackArgumentList {
     return ,$list.ToArray()
 }
 
+function ConvertTo-ProcessArgument {
+    param([AllowEmptyString()][string]$Argument)
+
+    if ($null -eq $Argument) {
+        return '""'
+    }
+
+    if ($Argument.Length -gt 0 -and $Argument -notmatch '[\s"]') {
+        return $Argument
+    }
+
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+
+    foreach ($char in $Argument.ToCharArray()) {
+        if ($char -eq '\') {
+            $backslashes++
+            continue
+        }
+
+        if ($char -eq '"') {
+            [void]$builder.Append('\' * (($backslashes * 2) + 1))
+            [void]$builder.Append('"')
+            $backslashes = 0
+            continue
+        }
+
+        if ($backslashes -gt 0) {
+            [void]$builder.Append('\' * $backslashes)
+            $backslashes = 0
+        }
+        [void]$builder.Append($char)
+    }
+
+    if ($backslashes -gt 0) {
+        [void]$builder.Append('\' * ($backslashes * 2))
+    }
+    [void]$builder.Append('"')
+
+    return $builder.ToString()
+}
+
 function Get-AppIconPath {
     $scriptDir = Get-AppRoot
     $candidates = @(
@@ -1051,7 +1094,7 @@ $btnRun.Add_Click({
         -IncrementMax $incMaxArg `
         -RulesPath $rulesPath
 
-    $quotedArgs = $argList | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+    $quotedArgs = $argList | ForEach-Object { ConvertTo-ProcessArgument $_ }
     $argsText = [string]::Join(" ", $quotedArgs)
 
     $txtOutput.Clear()
@@ -1067,7 +1110,7 @@ $btnRun.Add_Click({
         Cleanup-RunLog
         $script:RunLogPath = Join-Path $env:TEMP ("hc_gui_run_" + [Guid]::NewGuid().ToString("N") + ".log")
         $script:RunLogReadPos = 0
-        $proc = Start-Process -FilePath $exePath -ArgumentList $argList -WorkingDirectory $workingDir -NoNewWindow -PassThru -RedirectStandardOutput $script:RunLogPath -RedirectStandardError $script:RunLogPath
+        $proc = Start-Process -FilePath $exePath -ArgumentList $argsText -WorkingDirectory $workingDir -NoNewWindow -PassThru -RedirectStandardOutput $script:RunLogPath -RedirectStandardError $script:RunLogPath
     } catch {
         Cleanup-RunLog
         Cleanup-TempHash
